@@ -1,0 +1,335 @@
+# Bean's coffee-station display: the bag that's open and where to set the grinder for it, laid
+# out like the app's Now brewing widget. For a Waveshare ESP32-S3-ePaper-1.54 (the V2 board:
+# an ESP32-S3 with a 1.54" black-and-white e-paper screen, 200x200, in its case, on USB-C
+# power). It needs no Home Assistant: it reads one link, made
+# in the app (Settings, Coffee station display), once a minute, and redraws when it changes.
+#
+# Setting up: flash this, join it to Wi-Fi (its "Bean display" hotspot asks for yours), then
+# open http://bean-display.local and paste the link into "Display link".
+
+substitutions:
+  name: bean-display
+  # How often it asks. The screen only redraws when something changed.
+  check_every: 60s
+
+esphome:
+  name: ${name}
+  friendly_name: Bean display
+  project:
+    name: gxlabs.bean-display
+    version: "0.1"
+  on_boot:
+    - priority: 600
+      then:
+        # The board's two power pins: GPIO17 high keeps it on when it runs from a battery
+        # (its PWR button only starts it), and GPIO6 low powers the panel.
+        - output.turn_on: stay_on
+        - output.turn_off: panel_off
+    - priority: -100
+      then:
+        - component.update: screen
+
+output:
+  - platform: gpio
+    id: stay_on
+    pin: GPIO17
+  - platform: gpio
+    id: panel_off
+    pin: GPIO6
+
+esp32:
+  board: esp32-s3-devkitc-1
+  framework:
+    type: esp-idf
+
+logger:
+  hardware_uart: USB_SERIAL_JTAG  # the board's USB-C port is the chip's own
+
+wifi:
+  ap:
+    ssid: Bean display
+captive_portal:
+improv_serial:
+
+ota:
+  - platform: esphome
+
+# The device's own page, where the link is pasted.
+web_server:
+  port: 80
+  version: 3
+
+http_request:
+  verify_ssl: true
+  timeout: 10s
+
+globals:
+  # What's on the screen: `version` from the link, so it's only redrawn when that moves.
+  - id: shown_version
+    type: std::string
+    initial_value: '""'
+  - id: status
+    type: std::string
+    initial_value: '"Starting"'
+  - id: bags
+    type: std::vector<std::vector<std::string>>
+  - id: page
+    type: int
+    initial_value: "0"
+
+text:
+  - platform: template
+    id: display_link
+    name: Display link
+    icon: mdi:link-variant
+    mode: text
+    optimistic: true
+    restore_value: true
+    max_length: 120
+    on_value:
+      - script.execute: check
+
+interval:
+  - interval: ${check_every}
+    then:
+      - script.execute: check
+
+script:
+  - id: check
+    mode: single
+    then:
+      - if:
+          condition:
+            lambda: return id(display_link).state.empty();
+          then:
+            - lambda: |-
+                if (id(status) != "No link") {
+                  id(status) = "No link";
+                  id(bags).clear();
+                  id(shown_version) = "";
+                  id(screen).update();
+                }
+          else:
+            - if:
+                condition:
+                  wifi.connected:
+                then:
+                  - http_request.get:
+                      url: !lambda return id(display_link).state;
+                      capture_response: true
+                      max_response_buffer_size: 8192
+                      on_response:
+                        - lambda: |-
+                            if (response->status_code == 404) {
+                              if (id(status) != "Link ended") {
+                                id(status) = "Link ended";
+                                id(bags).clear();
+                                id(shown_version) = "";
+                                id(screen).update();
+                              }
+                              return;
+                            }
+                            if (response->status_code != 200) return;  // keep what's shown
+                            std::string version;
+                            std::vector<std::vector<std::string>> read;
+                            bool ok = json::parse_json(body, [&](JsonObject root) -> bool {
+                              version = root["version"] | "";
+                              for (JsonObject bag : root["bags"].as<JsonArray>()) {
+                                // bean, roaster, method, gear, then label and value, four times.
+                                std::vector<std::string> b = {
+                                  bag["bean"] | "", bag["roaster"] | "", bag["method"] | "", bag["gear"] | ""};
+                                int n = 0;
+                                for (JsonObject stat : bag["stats"].as<JsonArray>()) {
+                                  if (n++ == 4) break;
+                                  b.push_back(stat["label"] | "");
+                                  b.push_back(stat["value"] | "");
+                                }
+                                read.push_back(b);
+                              }
+                              return true;
+                            });
+                            if (!ok || version.empty()) return;
+                            if (version == id(shown_version) && id(status) == "OK") return;
+                            id(shown_version) = version;
+                            id(status) = "OK";
+                            id(bags) = read;
+                            if (id(page) >= (int) read.size()) id(page) = 0;
+                            id(screen).update();
+
+# The BOOT button turns to the next bag, as swiping the widget does; held, it asks the link
+# now, not at the next minute.
+binary_sensor:
+  - platform: gpio
+    id: next_bag
+    pin:
+      number: GPIO0
+      mode: INPUT_PULLUP
+      inverted: true
+      ignore_strapping_warning: true
+    filters:
+      - delayed_on: 20ms
+    on_click:
+      - min_length: 20ms
+        max_length: 700ms
+        then:
+          - lambda: |-
+              if (id(bags).size() > 1) {
+                id(page) = (id(page) + 1) % id(bags).size();
+                id(screen).update();
+              }
+      - min_length: 701ms
+        max_length: 10s
+        then:
+          - script.execute: check
+
+font:
+  - file: "gfonts://Inter@700"
+    id: title
+    size: 26
+    glyphsets: [GF_Latin_Core]
+  - file: "gfonts://Inter@700"
+    id: title_small
+    size: 20
+    glyphsets: [GF_Latin_Core]
+  - file: "gfonts://Inter@400"
+    id: subtitle
+    size: 17
+    glyphsets: [GF_Latin_Core]
+  - file: "gfonts://Inter@700"
+    id: big_number
+    size: 30
+    glyphs: " 0123456789.:"
+  - file: "gfonts://Inter@400"
+    id: unit
+    size: 15
+    glyphs: " gmLC°"
+  - file: "gfonts://Inter@400"
+    id: label
+    size: 14
+    glyphsets: [GF_Latin_Core]
+
+# The brew methods' pictures, the app's own (white for ink: a one-bit image lights what's bright).
+image:
+  - file: icons/aeropress.png
+    id: icon_aeropress
+    type: BINARY
+    resize: 40x40
+  - file: icons/chemex.png
+    id: icon_chemex
+    type: BINARY
+    resize: 40x40
+  - file: icons/cold-brew.png
+    id: icon_cold_brew
+    type: BINARY
+    resize: 40x40
+  - file: icons/drip.png
+    id: icon_drip
+    type: BINARY
+    resize: 40x40
+  - file: icons/espresso.png
+    id: icon_espresso
+    type: BINARY
+    resize: 40x40
+  - file: icons/french-press.png
+    id: icon_french_press
+    type: BINARY
+    resize: 40x40
+  - file: icons/moka.png
+    id: icon_moka
+    type: BINARY
+    resize: 40x40
+  - file: icons/siphon.png
+    id: icon_siphon
+    type: BINARY
+    resize: 40x40
+  - file: icons/v60.png
+    id: icon_v60
+    type: BINARY
+    resize: 40x40
+
+spi:
+  clk_pin: GPIO12
+  mosi_pin: GPIO13
+
+display:
+  - platform: epaper_spi
+    id: screen
+    model: Waveshare-1.54in-v2
+    cs_pin: GPIO11
+    dc_pin: GPIO10
+    reset_pin: GPIO9
+    busy_pin: GPIO8
+    # Drawn when something changes (the `check` script), not on a clock; and in full each
+    # time, which leaves no ghost of the last bag.
+    update_interval: never
+    # The same layout as mockup/render.py, which draws it without a device.
+    lambda: |-
+      const int W = 200, H = 200, M = 10;
+      if (id(bags).empty()) {
+        const char *first, *second = "";
+        if (id(status) == "No link") {
+          first = "Paste your link at";
+          second = "${name}.local";
+        } else if (id(status) == "Link ended") {
+          first = "That link has ended.";
+          second = "Make a new one in the app.";
+        } else if (id(status) == "OK") {
+          first = "Nothing brewing.";
+          second = "Log a cup to see it here.";
+        } else {
+          first = "Connecting";
+        }
+        it.print(W / 2, 62, id(title), Color::BLACK, TextAlign::CENTER, "Bean");
+        it.print(W / 2, 108, id(label), Color::BLACK, TextAlign::CENTER, first);
+        it.print(W / 2, 128, id(label), Color::BLACK, TextAlign::CENTER, second);
+        return;
+      }
+      const auto &bag = id(bags)[id(page) % id(bags).size()];
+
+      // The method's picture, top right, its top level with the bean's name.
+      const int ICON = 40;
+      esphome::image::Image *icon = nullptr;
+      if (bag[2] == "AeroPress") icon = id(icon_aeropress);
+      else if (bag[2] == "Chemex") icon = id(icon_chemex);
+      else if (bag[2] == "Cold Brew") icon = id(icon_cold_brew);
+      else if (bag[2] == "Drip") icon = id(icon_drip);
+      else if (bag[2] == "Espresso") icon = id(icon_espresso);
+      else if (bag[2] == "French Press") icon = id(icon_french_press);
+      else if (bag[2] == "Moka") icon = id(icon_moka);
+      else if (bag[2] == "Siphon") icon = id(icon_siphon);
+      else if (bag[2] == "V60") icon = id(icon_v60);
+      if (icon != nullptr) it.image(W - M - ICON, 10, icon, Color::BLACK, Color::WHITE);
+      int room = icon != nullptr ? W - 2 * M - ICON - 6 : W - 2 * M;
+
+      // The bean and its roaster.
+      int x1, y1, width, height;
+      it.get_text_bounds(0, 0, bag[0].c_str(), id(title), TextAlign::TOP_LEFT, &x1, &y1, &width, &height);
+      it.start_clipping(M, 0, M + room, 66);
+      it.print(M, 8, width > room ? id(title_small) : id(title), Color::BLACK, bag[0].c_str());
+      it.print(M, 40, id(subtitle), Color::BLACK, bag[1].c_str());
+      it.end_clipping();
+      it.line(M, 68, W - M, 68, Color::BLACK);
+
+      // Grind, dose, yield and ratio, two by two: the number with its unit small beside it,
+      // and its name underneath.
+      for (int i = 0; 5 + i < (int) bag.size() && i < 8; i += 2) {
+        int x = M + ((i / 2) % 2) * 96, y = 78 + (i / 4) * 56;
+        const std::string &value = bag[5 + i];
+        auto space = value.find(' ');
+        std::string digits = value.substr(0, space);
+        it.print(x, y, id(big_number), Color::BLACK, digits.c_str());
+        if (space != std::string::npos) {
+          it.get_text_bounds(0, 0, digits.c_str(), id(big_number), TextAlign::TOP_LEFT, &x1, &y1, &width, &height);
+          it.print(x + width + 3, y + 13, id(unit), Color::BLACK, value.substr(space + 1).c_str());
+        }
+        it.print(x + 1, y + 34, id(label), Color::BLACK, bag[4 + i].c_str());
+      }
+
+      // One dot a bag, the one shown filled.
+      int count = id(bags).size();
+      if (count > 1) {
+        for (int i = 0; i < count; i++) {
+          int x = W / 2 + (i * 2 - (count - 1)) * 6;
+          if (i == id(page)) it.filled_circle(x, H - 6, 3, Color::BLACK); else it.circle(x, H - 6, 3, Color::BLACK);
+        }
+      }
