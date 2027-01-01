@@ -37,6 +37,25 @@ checks for changes now.
 `python mockup/render.py` draws the screen's layout as a picture (it needs Pillow, and the
 fonts ESPHome downloads on its first build), to try a layout without flashing.
 
+## Home Assistant
+If you have Home Assistant, it finds the display by itself once the display is on your Wi-Fi.
+Open Settings, Devices & services, look for "Bean display" under Discovered, and press Add.
+There is no key to type.
+
+It gives you the room's temperature and humidity, the bag on the screen with its grind, dose,
+yield and ratio, how many bags are open, both buttons and the Wi-Fi signal. The battery's
+readings are there too but off until you turn them on, since without a battery fitted they
+would say it's full. The case is warmed by its own electronics, so the temperature reads
+higher than the room and the humidity lower.
+
+Without Home Assistant there is nothing to do or turn off.
+
+### Everything the board can sense
+`bean-display-ha.yaml` is for people who build their own: the same display, plus how loud the
+room is (measured on the device; no sound leaves it) and the chip's details. Put
+`bean_display_api_key: "<openssl rand -base64 32>"` in a `secrets.yaml` beside it, then
+`esphome run bean-display-ha.yaml`. Don't pass that build on: your key is in it.
+
 ## The link's answer
 `GET https://bean-api.gxlabs.co/display/<key>`, no sign-in:
 

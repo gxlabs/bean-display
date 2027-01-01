@@ -1,6 +1,6 @@
-# The coffee-station display with everything its board can sense given to Home Assistant.
-# It's bean-display.yaml, unchanged, with this on top: the prebuilt firmware on the website is
-# made from that file, and stays free of Home Assistant.
+# The coffee-station display with the rest of what its board can sense given to Home Assistant:
+# loudness, and the chip's and Wi-Fi's details. It's bean-display.yaml with this on top; that
+# file's firmware, the website's, already gives Home Assistant what most people want.
 #
 # Needs a secrets.yaml beside it (not committed) with `bean_display_api_key`, 32 random bytes
 # in base64: `openssl rand -base64 32`. Home Assistant asks for it when adding the device.
@@ -8,25 +8,19 @@
 packages:
   display: !include bean-display.yaml
 
+# Built in a folder of its own: this firmware has the key above in it, and must never be what's
+# copied to the website from bean-display.yaml's.
+esphome:
+  build_path: build/bean-display-ha
+  name_add_mac_suffix: false
+
 api:
   encryption:
     key: !secret bean_display_api_key
-  # It's a coffee display first: no restarting because Home Assistant is away.
-  reboot_timeout: 0s
 
 psram:
   mode: octal
   speed: 80MHz
-
-time:
-  - platform: homeassistant
-    id: ha_time
-
-# The board's own bus: the SHTC3 (temperature and humidity) and the ES8311 (microphone).
-i2c:
-  sda: GPIO47
-  scl: GPIO48
-  scan: true
 
 output:
   # Low powers the audio side, and an output starts low. Nothing ever raises it.
@@ -61,14 +55,6 @@ debug:
   update_interval: 60s
 
 sensor:
-  - platform: shtcx
-    address: 0x70
-    update_interval: 60s
-    temperature:
-      name: Temperature
-    humidity:
-      name: Humidity
-
   # Decibels below the loudest the microphone can hear (0), not a sound meter's dB.
   - platform: sound_level
     microphone: mic
@@ -79,39 +65,9 @@ sensor:
     peak:
       name: Sound peak
 
-  # Halved by the board on its way to the chip.
-  - platform: adc
-    id: battery_voltage
-    name: Battery voltage
-    pin: GPIO4
-    attenuation: 12db
-    samples: 16
-    update_interval: 60s
-    filters:
-      - multiply: 2
-    entity_category: diagnostic
-  # The maker's curve from voltage to charge.
-  - platform: copy
-    source_id: battery_voltage
-    name: Battery
-    unit_of_measurement: "%"
-    device_class: battery
-    accuracy_decimals: 0
-    entity_category: diagnostic
-    filters:
-      - lambda: |-
-          float mv = x * 1000.0f;
-          return clamp((-mv * mv + 9016.0f * mv - 19189000.0f) / 10000.0f, 0.0f, 100.0f);
-
   - platform: internal_temperature
     name: Chip temperature
     entity_category: diagnostic
-  - platform: wifi_signal
-    name: Wi-Fi signal
-    update_interval: 60s
-  - platform: uptime
-    type: timestamp
-    name: Last restart
   - platform: debug
     free:
       name: Memory free
@@ -126,100 +82,7 @@ sensor:
     cpu_frequency:
       name: CPU frequency
 
-  - platform: template
-    name: Open bags
-    icon: mdi:sack
-    accuracy_decimals: 0
-    update_interval: 15s
-    lambda: |-
-      if (id(status) != "OK") return {};
-      return id(bags).size();
-
-binary_sensor:
-  - id: !extend next_bag
-    name: BOOT button
-  - platform: gpio
-    name: PWR button
-    pin:
-      number: GPIO18
-      mode: INPUT_PULLUP
-      inverted: true
-    filters:
-      - delayed_on: 20ms
-
-# The bag on the screen: bean, roaster, method, gear, then label and value, four times.
 text_sensor:
-  - platform: template
-    name: Bean
-    icon: mdi:coffee
-    update_interval: 15s
-    lambda: |-
-      if (id(bags).empty()) return std::string("");
-      return id(bags)[id(page) % id(bags).size()][0];
-  - platform: template
-    name: Roaster
-    icon: mdi:store
-    update_interval: 15s
-    lambda: |-
-      if (id(bags).empty()) return std::string("");
-      return id(bags)[id(page) % id(bags).size()][1];
-  - platform: template
-    name: Brew method
-    icon: mdi:coffee-maker
-    update_interval: 15s
-    lambda: |-
-      if (id(bags).empty()) return std::string("");
-      return id(bags)[id(page) % id(bags).size()][2];
-  - platform: template
-    name: Gear
-    icon: mdi:grain
-    update_interval: 15s
-    lambda: |-
-      if (id(bags).empty()) return std::string("");
-      return id(bags)[id(page) % id(bags).size()][3];
-  - platform: template
-    name: Grind
-    icon: mdi:tune-vertical
-    update_interval: 15s
-    lambda: |-
-      if (id(bags).empty()) return std::string("");
-      const auto &bag = id(bags)[id(page) % id(bags).size()];
-      for (size_t i = 4; i + 1 < bag.size(); i += 2) if (bag[i] == "Grind") return bag[i + 1];
-      return std::string("");
-  - platform: template
-    name: Dose
-    icon: mdi:scale
-    update_interval: 15s
-    lambda: |-
-      if (id(bags).empty()) return std::string("");
-      const auto &bag = id(bags)[id(page) % id(bags).size()];
-      for (size_t i = 4; i + 1 < bag.size(); i += 2) if (bag[i] == "Dose") return bag[i + 1];
-      return std::string("");
-  - platform: template
-    name: Yield
-    icon: mdi:cup
-    update_interval: 15s
-    lambda: |-
-      if (id(bags).empty()) return std::string("");
-      const auto &bag = id(bags)[id(page) % id(bags).size()];
-      for (size_t i = 4; i + 1 < bag.size(); i += 2) if (bag[i] == "Yield") return bag[i + 1];
-      return std::string("");
-  - platform: template
-    name: Ratio
-    icon: mdi:division
-    update_interval: 15s
-    lambda: |-
-      if (id(bags).empty()) return std::string("");
-      const auto &bag = id(bags)[id(page) % id(bags).size()];
-      for (size_t i = 4; i + 1 < bag.size(); i += 2) if (bag[i] == "Ratio") return bag[i + 1];
-      return std::string("");
-  - platform: template
-    name: Display status
-    icon: mdi:information-outline
-    entity_category: diagnostic
-    update_interval: 15s
-    lambda: return id(status);
-
   - platform: wifi_info
     ip_address:
       name: IP address
