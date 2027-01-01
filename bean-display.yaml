@@ -1,23 +1,30 @@
 # Bean's coffee-station display: the bag that's open and where to set the grinder for it, laid
 # out like the app's Now brewing widget. For a Waveshare ESP32-S3-ePaper-1.54 (the V2 board:
 # an ESP32-S3 with a 1.54" black-and-white e-paper screen, 200x200, in its case, on USB-C
-# power). It needs no Home Assistant: it reads one link, made
-# in the app (Settings, Coffee station display), once a minute, and redraws when it changes.
+# power). It needs no Home Assistant: it reads one link, once a minute, and redraws when it
+# changes.
 #
-# Setting up: flash this, join it to Wi-Fi (its "Bean display" hotspot asks for yours), then
-# open http://bean-display.local and paste the link into "Display link".
+# Setting up: flash this and join it to Wi-Fi (its screen has a code to scan that joins its
+# "Bean display" hotspot, which asks for yours). It then shows a second code to scan, and six
+# digits: scanning opens Bean and pairs it; so does typing the digits into the app or website
+# (Settings, Coffee station display). Either way the display is given its link. It serves no
+# page of its own.
 
 substitutions:
   name: bean-display
   # How often it asks. The screen only redraws when something changed.
   check_every: 60s
+  # Where it asks for a pairing code, and is told its link.
+  server: https://bean-api.gxlabs.co
+  # What its pairing code to scan opens, with the six digits on the end: the app, or the website.
+  pair_page: https://bean.gxlabs.co/display?code=
 
 esphome:
   name: ${name}
   friendly_name: Bean display
   project:
     name: gxlabs.bean-display
-    version: "0.1"
+    version: "0.2"
   on_boot:
     - priority: 600
       then:
@@ -54,11 +61,6 @@ improv_serial:
 ota:
   - platform: esphome
 
-# The device's own page, where the link is pasted.
-web_server:
-  port: 80
-  version: 3
-
 http_request:
   verify_ssl: true
   timeout: 10s
@@ -71,17 +73,29 @@ globals:
   - id: status
     type: std::string
     initial_value: '"Starting"'
+  # Pairing: the code on the screen, the secret the server's answer is asked for with, and
+  # which setup screen is up ("wifi", "connecting" or the code), so it's drawn once.
+  - id: pair_code
+    type: std::string
+    initial_value: '""'
+  - id: pair_token
+    type: std::string
+    initial_value: '""'
+  - id: shown_setup
+    type: std::string
+    initial_value: '""'
   - id: bags
     type: std::vector<std::vector<std::string>>
   - id: page
     type: int
     initial_value: "0"
 
+# The link it reads, kept across restarts. Pairing sets it.
 text:
   - platform: template
     id: display_link
     name: Display link
-    icon: mdi:link-variant
+    internal: true
     mode: text
     optimistic: true
     restore_value: true
@@ -93,6 +107,9 @@ interval:
   - interval: ${check_every}
     then:
       - script.execute: check
+  - interval: 5s
+    then:
+      - script.execute: pair
 
 script:
   - id: check
@@ -102,13 +119,11 @@ script:
           condition:
             lambda: return id(display_link).state.empty();
           then:
+            # Nothing to read yet: the `pair` script is getting it a link.
             - lambda: |-
-                if (id(status) != "No link") {
-                  id(status) = "No link";
-                  id(bags).clear();
-                  id(shown_version) = "";
-                  id(screen).update();
-                }
+                id(status) = "No link";
+                id(bags).clear();
+                id(shown_version) = "";
           else:
             - if:
                 condition:
@@ -121,12 +136,11 @@ script:
                       on_response:
                         - lambda: |-
                             if (response->status_code == 404) {
-                              if (id(status) != "Link ended") {
-                                id(status) = "Link ended";
-                                id(bags).clear();
-                                id(shown_version) = "";
-                                id(screen).update();
-                              }
+                              // The link was turned off or remade: forget it, and pair again.
+                              id(shown_setup) = "";
+                              auto call = id(display_link).make_call();
+                              call.set_value("");
+                              call.perform();
                               return;
                             }
                             if (response->status_code != 200) return;  // keep what's shown
@@ -156,6 +170,67 @@ script:
                             if (id(page) >= (int) read.size()) id(page) = 0;
                             id(screen).update();
 
+  # With no link, every five seconds: put up the right setup screen, and once on Wi-Fi ask
+  # the server for a code, then whether the code's been typed in. The answer is the link.
+  - id: pair
+    mode: single
+    then:
+      - lambda: |-
+          if (!id(display_link).state.empty()) return;
+          std::string want = !wifi::global_wifi_component->is_connected() ? "wifi"
+            : id(pair_code).empty() ? "connecting" : id(pair_code);
+          if (want != id(shown_setup)) {
+            id(shown_setup) = want;
+            if (want.size() == 6) id(pair_qr).set_value(std::string("${pair_page}") + want);
+            id(bags).clear();
+            id(screen).update();
+          }
+      - if:
+          condition:
+            lambda: return id(display_link).state.empty() && wifi::global_wifi_component->is_connected();
+          then:
+            - if:
+                condition:
+                  lambda: return id(pair_token).empty();
+                then:
+                  - http_request.post:
+                      url: ${server}/display/pair
+                      capture_response: true
+                      max_response_buffer_size: 512
+                      on_response:
+                        - lambda: |-
+                            if (response->status_code != 200) return;
+                            json::parse_json(body, [&](JsonObject root) -> bool {
+                              id(pair_code) = root["code"] | "";
+                              id(pair_token) = root["token"] | "";
+                              return true;
+                            });
+                else:
+                  - http_request.get:
+                      url: !lambda return std::string("${server}/display/pair/") + id(pair_token);
+                      capture_response: true
+                      max_response_buffer_size: 512
+                      on_response:
+                        - lambda: |-
+                            if (response->status_code == 404) {
+                              // The code ran out: ask for another. The old one stays up till then.
+                              id(pair_token) = "";
+                              return;
+                            }
+                            if (response->status_code != 200) return;
+                            std::string url;
+                            json::parse_json(body, [&](JsonObject root) -> bool {
+                              url = root["url"] | "";
+                              return true;
+                            });
+                            if (url.empty()) return;
+                            id(pair_code) = "";
+                            id(pair_token) = "";
+                            id(status) = "Starting";
+                            auto call = id(display_link).make_call();
+                            call.set_value(url);
+                            call.perform();
+
 # The BOOT button turns to the next bag, as swiping the widget does; held, it asks the link
 # now, not at the next minute.
 binary_sensor:
@@ -182,6 +257,16 @@ binary_sensor:
         then:
           - script.execute: check
 
+# The two codes to scan while setting up: one joins its hotspot, one pairs it (set when the
+# server gives it its digits).
+qr_code:
+  - id: wifi_qr
+    value: "WIFI:S:Bean display;T:nopass;;"
+    ecc: LOW
+  - id: pair_qr
+    value: "${pair_page}000000"
+    ecc: LOW
+
 font:
   - file: "gfonts://Inter@700"
     id: title
@@ -191,7 +276,7 @@ font:
     id: title_small
     size: 20
     glyphsets: [GF_Latin_Core]
-  - file: "gfonts://Inter@400"
+  - file: "gfonts://Inter@600"
     id: subtitle
     size: 17
     glyphsets: [GF_Latin_Core]
@@ -199,11 +284,11 @@ font:
     id: big_number
     size: 30
     glyphs: " 0123456789.:"
-  - file: "gfonts://Inter@400"
+  - file: "gfonts://Inter@600"
     id: unit
     size: 15
     glyphs: " gmLC°"
-  - file: "gfonts://Inter@400"
+  - file: "gfonts://Inter@600"
     id: label
     size: 14
     glyphsets: [GF_Latin_Core]
@@ -265,15 +350,29 @@ display:
     # The same layout as mockup/render.py, which draws it without a device.
     lambda: |-
       const int W = 200, H = 200, M = 10;
+      if (id(bags).empty() && id(display_link).state.empty()) {
+        // Setting up: Wi-Fi first, then pairing. Each has a code to scan and the words for
+        // doing it by hand.
+        if (id(shown_setup) == "wifi") {
+          it.print(W / 2, 6, id(label), Color::BLACK, TextAlign::TOP_CENTER, "Scan to set up Wi-Fi");
+          it.qr_code((W - 25 * 5) / 2, 28, id(wifi_qr), Color::BLACK, 5);
+          it.print(W / 2, 160, id(label), Color::BLACK, TextAlign::TOP_CENTER, "or join the Wi-Fi network");
+          it.print(W / 2, 178, id(label), Color::BLACK, TextAlign::TOP_CENTER, "Bean display");
+        } else if (id(pair_code).size() == 6) {
+          std::string code = id(pair_code).substr(0, 3) + " " + id(pair_code).substr(3);
+          it.print(W / 2, 4, id(label), Color::BLACK, TextAlign::TOP_CENTER, "Scan, or enter this code");
+          it.print(W / 2, 20, id(label), Color::BLACK, TextAlign::TOP_CENTER, "in the Bean app");
+          it.qr_code((W - 29 * 4) / 2, 42, id(pair_qr), Color::BLACK, 4);
+          it.print(W / 2, 162, id(big_number), Color::BLACK, TextAlign::TOP_CENTER, code.c_str());
+        } else {
+          it.print(W / 2, 62, id(title), Color::BLACK, TextAlign::CENTER, "Bean");
+          it.print(W / 2, 108, id(label), Color::BLACK, TextAlign::CENTER, "Connecting");
+        }
+        return;
+      }
       if (id(bags).empty()) {
         const char *first, *second = "";
-        if (id(status) == "No link") {
-          first = "Paste your link at";
-          second = "${name}.local";
-        } else if (id(status) == "Link ended") {
-          first = "That link has ended.";
-          second = "Make a new one in the app.";
-        } else if (id(status) == "OK") {
+        if (id(status) == "OK") {
           first = "Nothing brewing.";
           second = "Log a cup to see it here.";
         } else {
@@ -304,9 +403,31 @@ display:
       // The bean and its roaster.
       int x1, y1, width, height;
       it.get_text_bounds(0, 0, bag[0].c_str(), id(title), TextAlign::TOP_LEFT, &x1, &y1, &width, &height);
+      int small_width;
+      it.get_text_bounds(0, 0, bag[0].c_str(), id(title_small), TextAlign::TOP_LEFT, &x1, &y1, &small_width, &height);
       it.start_clipping(M, 0, M + room, 66);
-      it.print(M, 8, width > room ? id(title_small) : id(title), Color::BLACK, bag[0].c_str());
-      it.print(M, 40, id(subtitle), Color::BLACK, bag[1].c_str());
+      if (small_width <= room) {
+        it.print(M, 8, width > room ? id(title_small) : id(title), Color::BLACK, bag[0].c_str());
+        it.print(M, 40, id(subtitle), Color::BLACK, bag[1].c_str());
+      } else {
+        // Too long for one line even small: two lines, broken at the last space that fits,
+        // and the roaster smaller under them.
+        const std::string &name = bag[0];
+        size_t cut = std::string::npos;
+        for (size_t at = name.find(' '); at != std::string::npos; at = name.find(' ', at + 1)) {
+          it.get_text_bounds(0, 0, name.substr(0, at).c_str(), id(title_small), TextAlign::TOP_LEFT, &x1, &y1, &width, &height);
+          if (width > room) break;
+          cut = at;
+        }
+        if (cut == std::string::npos) {
+          it.print(M, 8, id(title_small), Color::BLACK, name.c_str());
+          it.print(M, 40, id(subtitle), Color::BLACK, bag[1].c_str());
+        } else {
+          it.print(M, 2, id(title_small), Color::BLACK, name.substr(0, cut).c_str());
+          it.print(M, 24, id(title_small), Color::BLACK, name.substr(cut + 1).c_str());
+          it.print(M, 48, id(label), Color::BLACK, bag[1].c_str());
+        }
+      }
       it.end_clipping();
       it.line(M, 68, W - M, 68, Color::BLACK);
 
